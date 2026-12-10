@@ -1861,16 +1861,27 @@ void pcBltPattern(struct RastPort* port asm("a1"), CONST PLANEPTR mask asm("a0")
 void pcRectFill(struct RastPort* port asm("a1"), WORD x_min asm("d0"), WORD y_min asm("d1"),
     WORD x_max asm("d2"), WORD y_max asm("d3"), struct GfxBase* graphics asm("a6"))
 {
-    if (!(port->Flags & AREAOUTLINE)) {
-        BltPattern(port, NULL, x_min, y_min, x_max, y_max, 0);
+    BOOL outline = (port->Flags & AREAOUTLINE) != 0;
+    BOOL fill = TRUE;
+    WORD left = x_min, top = y_min, right = x_max, bottom = y_max;
+
+    if (outline && (port->DrawMode & COMPLEMENT)) {
+        ++left;
+        ++top;
+        --right;
+        --bottom;
+        fill = right >= left && bottom >= top;
+    }
+
+    // Keep a single public call site so the SDK inline puts the NULL mask in A0.
+    if (fill) {
+        BltPattern(port, NULL, left, top, right, bottom, 0);
+    }
+
+    if (!outline) {
         return;
     }
-    if (port->DrawMode & COMPLEMENT) {
-        WORD left = x_min + 1, top = y_min + 1, right = x_max - 1, bottom = y_max - 1;
-        if (right >= left && bottom >= top) { BltPattern(port, NULL, left, top, right, bottom, 0); }
-    } else {
-        BltPattern(port, NULL, x_min, y_min, x_max, y_max, 0);
-    }
+
     UBYTE foreground = port->FgPen, mode = port->DrawMode;
     UBYTE minterms[8];
     for (unsigned i = 0; i < 8; ++i) { minterms[i] = port->minterms[i]; }
