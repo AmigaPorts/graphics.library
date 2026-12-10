@@ -784,7 +784,8 @@ BOOL pcRefreshNativeDisplay(struct GfxBase* graphics)
     composition.framebuffer = &buffers->field;
     composition.scratch = &buffers->scratch;
     composition.occlusion = &buffers->occlusion;
-    struct GraphicsFramebufferPalette colors = native->colors;
+    struct GraphicsFramebufferPalette colors;
+    CopyMem(&native->colors, &colors, sizeof(colors));
     colors.colors[0] = active->background.color;
     composition.colors = &colors;
     pcReadViewPortSpriteLayout(&composition.working.sprites, NULL, graphics);
@@ -848,8 +849,8 @@ BOOL pcRefreshNativeDisplay(struct GfxBase* graphics)
 
     if (success) {
         completeBitmapReplies(native, native->display, source, FALSE);
-        native->colors = colors;
-        native->sprite_rows = field.retained;
+        CopyMem(&colors, &native->colors, sizeof(colors));
+        CopyMem(&field.retained, &native->sprite_rows, sizeof(native->sprite_rows));
         native->controls = controls;
 
         if (next_display != native->display) {
