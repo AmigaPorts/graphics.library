@@ -91,6 +91,23 @@ uint32_t __umodsi3(uint32_t numerator, uint32_t denominator)
     return remainder;
 }
 
+uint64_t __amigaos_udivmodsi4(uint32_t numerator, uint32_t denominator)
+{
+    uint32_t quotient, remainder;
+
+    if (denominator <= UINT16_MAX && (numerator >> 16) < denominator) {
+        // DIVU.W returns the remainder and quotient together when both fit.
+        __asm__("divu.w %1,%0" : "+d"(numerator) : "d"((uint16_t)denominator) : "cc");
+        quotient = (uint16_t)numerator;
+        remainder = numerator >> 16;
+    } else {
+        quotient = divide(numerator, denominator, &remainder);
+    }
+
+    // The Amiga GCC helper returns the quotient in D0 and remainder in D1.
+    return ((uint64_t)quotient << 32) | remainder;
+}
+
 int32_t __divsi3(int32_t numerator, int32_t denominator)
 {
     uint32_t left = numerator < 0 ? 0U - (uint32_t)numerator : (uint32_t)numerator;
