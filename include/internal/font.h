@@ -13,16 +13,26 @@
 #define FONT_EXTENSION_TAGGED_ONLY 128
 
 // Immutable built-in strikes. Startup copies the headers before AddFont.
-// Size 8 is Latin-1; the user-selected size 9 retains its Amiga-1251 charset.
+// PixelMix builds expose both Topaz sizes using the same fixed-width raster.
+#ifdef GRAPHICS_EXTRA_FONT
+#define ROM_FONT_COUNT 3
+#else
+#define ROM_FONT_COUNT 2
+#endif
+
+extern const struct TextFont pcPixelMix;
+extern const struct TextFont pcPixelMixTopaz8;
+extern const struct TextFont pcPixelMixTopaz9;
+extern const struct TextFont pcW95FA;
 extern const struct TextFont pcTopaz8;
 extern const struct TextFont pcTopaz9;
 extern const struct TagItem pcTopaz9Tags[];
 
 // Startup of an unpublished library. Templates contain unextended font
 // headers and borrow immutable raster/metric storage for the library lifetime.
-// The first strike is the default; the second is the smaller ROM strike.
+// The first strike is the default.
 // Each tag list is borrowed with the immutable data; NULL means no font tags.
-BOOL pcInitROMFonts(const struct TextFont templates[2], const struct TagItem* const tags[2],
+BOOL pcInitROMFonts(const struct TextFont templates[ROM_FONT_COUNT], const struct TagItem* const tags[ROM_FONT_COUNT],
     struct GfxBase* graphics);
 // Remove only those startup allocations after their users have been removed.
 // Call on failed initialization too; public RemFont protects permanent fonts.

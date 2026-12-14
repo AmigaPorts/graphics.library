@@ -21,13 +21,13 @@
 static const struct TagItem tall_tags[] = {{TA_DeviceDPI, (100UL << 16) | 50}, {TAG_DONE, 0}};
 static const struct TagItem wide_tags[] = {{TA_DeviceDPI, (50UL << 16) | 100}, {TAG_DONE, 0}};
 
-BOOL pcInitROMFonts(const struct TextFont templates[2], const struct TagItem* const tags[2],
+BOOL pcInitROMFonts(const struct TextFont templates[ROM_FONT_COUNT], const struct TagItem* const tags[ROM_FONT_COUNT],
     struct GfxBase* graphics)
 {
     struct GraphicsLibrary* library = (APTR)graphics;
     struct ExecBase* SysBase = (APTR)graphics->ExecBase;
 
-    for (unsigned index = 0; index < 2; ++index) {
+    for (unsigned index = 0; index < ROM_FONT_COUNT; ++index) {
         struct TextFont* font = AllocMem(sizeof(*font), MEMF_PUBLIC);
 
         if (!font) {
@@ -59,7 +59,7 @@ void pcFreeROMFonts(struct GfxBase* graphics)
     struct GraphicsLibrary* library = (APTR)graphics;
     struct ExecBase* SysBase = (APTR)graphics->ExecBase;
 
-    for (unsigned index = 2; index > 0; --index) {
+    for (unsigned index = ROM_FONT_COUNT; index > 0; --index) {
         struct TextFont* font = library->initial_fonts[index - 1];
 
         if (!font) {

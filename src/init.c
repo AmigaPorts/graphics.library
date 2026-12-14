@@ -115,8 +115,20 @@ struct GfxBase* Init(ULONG segment asm("a0"), struct ExecBase* SysBase asm("a6")
         goto failed;
     }
 
-    const struct TextFont fonts[2] = {pcTopaz9, pcTopaz8};
-    const struct TagItem* const font_tags[2] = {pcTopaz9Tags, NULL};
+#ifdef GRAPHICS_DEFAULT_PIXELMIX
+    // Intuition opens topaz.font explicitly when it applies the system font.
+    const struct TextFont fonts[] = {pcPixelMix, pcPixelMixTopaz9, pcPixelMixTopaz8};
+    const struct TagItem* const font_tags[] = {NULL, NULL, NULL};
+#elif defined(GRAPHICS_EXTRA_FONT)
+    const struct TextFont fonts[] = {GRAPHICS_EXTRA_FONT, pcTopaz9, pcTopaz8};
+    const struct TagItem* const font_tags[] = {NULL, pcTopaz9Tags, NULL};
+#elif defined(GRAPHICS_DEFAULT_TOPAZ8)
+    const struct TextFont fonts[] = {pcTopaz8, pcTopaz9};
+    const struct TagItem* const font_tags[] = {NULL, pcTopaz9Tags};
+#else
+    const struct TextFont fonts[] = {pcTopaz9, pcTopaz8};
+    const struct TagItem* const font_tags[] = {pcTopaz9Tags, NULL};
+#endif
 
     if (!pcInitROMFonts(fonts, font_tags, base)) {
         goto failed;

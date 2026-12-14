@@ -3,6 +3,7 @@
 
 #include "internal/view.h"
 #include "internal/display.h"
+#include "internal/font.h"
 
 #include <exec/execbase.h>
 #include <exec/resident.h>
@@ -22,7 +23,7 @@ struct GraphicsLibrary {
     struct MonitorSpec* initial_monitor;
     BOOL initial_monitor_open;
     UBYTE initial_frequency;
-    struct TextFont* initial_fonts[2];
+    struct TextFont* initial_fonts[ROM_FONT_COUNT];
 };
 
 static inline struct PreparedViewPorts* pcPreparedViewPorts(struct GfxBase* graphics)

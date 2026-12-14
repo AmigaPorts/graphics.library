@@ -26,6 +26,23 @@ if(GRAPHICS_CPU STREQUAL "68000" AND NOT GRAPHICS_BACKEND STREQUAL "CHIPSET")
     message(FATAL_ERROR "The framebuffer backend requires a 68020 or later CPU")
 endif()
 
+set(GRAPHICS_DEFAULT_FONT "AUTO" CACHE STRING "Default ROM font (AUTO prefers a local PixelMix strike)")
+set_property(CACHE GRAPHICS_DEFAULT_FONT PROPERTY STRINGS AUTO PIXELMIX W95FA TOPAZ8 TOPAZ9)
+set(pixelmix_source "${CMAKE_CURRENT_SOURCE_DIR}/external/pixelmix.c")
+
+if(GRAPHICS_DEFAULT_FONT STREQUAL "AUTO")
+    if(EXISTS "${pixelmix_source}")
+        set(GRAPHICS_DEFAULT_FONT PIXELMIX)
+    else()
+        message(STATUS "Local PixelMix strike absent, see FONTS.md to generate it")
+        set(GRAPHICS_DEFAULT_FONT TOPAZ9)
+    endif()
+elseif(NOT GRAPHICS_DEFAULT_FONT MATCHES "^(PIXELMIX|W95FA|TOPAZ8|TOPAZ9)$")
+    message(FATAL_ERROR "Unknown GRAPHICS_DEFAULT_FONT: ${GRAPHICS_DEFAULT_FONT}")
+endif()
+
+message(STATUS "graphics.library default font: ${GRAPHICS_DEFAULT_FONT}")
+
 set(GRAPHICS_FRAMEBUFFER ON)
 set(GRAPHICS_CHIPSET ON)
 
@@ -93,6 +110,21 @@ set_property(TARGET graphics.library APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRE
 add_dependencies(graphics.library graphics)
 target_link_libraries(graphics.library graphics)
 
+if(GRAPHICS_DEFAULT_FONT STREQUAL "PIXELMIX")
+    if(NOT EXISTS "${pixelmix_source}")
+        message(FATAL_ERROR "Generate external/pixelmix.c with scripts/convert_font.py first. See FONTS.md")
+    endif()
+
+    target_sources(graphics.library PRIVATE "${pixelmix_source}")
+    target_compile_definitions(graphics.library PRIVATE GRAPHICS_EXTRA_FONT=pcPixelMix GRAPHICS_DEFAULT_PIXELMIX=1)
+elseif(GRAPHICS_DEFAULT_FONT STREQUAL "W95FA")
+    target_sources(graphics.library PRIVATE src/w95fa.c)
+    target_compile_definitions(graphics.library PRIVATE GRAPHICS_EXTRA_FONT=pcW95FA)
+    install(FILES LICENSE.W95FA DESTINATION Developer)
+elseif(GRAPHICS_DEFAULT_FONT STREQUAL "TOPAZ8")
+    target_compile_definitions(graphics.library PRIVATE GRAPHICS_DEFAULT_TOPAZ8=1)
+endif()
+
 if(GRAPHICS_CPU STREQUAL "68000")
     target_sources(graphics.library PRIVATE src/arithmetic.c)
 endif()
@@ -125,6 +157,7 @@ check_rom(graphics.library graphics.library)
 add_custom_command(TARGET graphics.library POST_BUILD
     COMMAND ${CMAKE_COMMAND}
         -DBACKEND=${GRAPHICS_BACKEND}
+        -DFONT=${GRAPHICS_DEFAULT_FONT}
         -DMODULE=$<TARGET_FILE:graphics.library>
         -DMAP=${CMAKE_CURRENT_BINARY_DIR}/graphics.library.map
         -DREPORT=${CMAKE_CURRENT_BINARY_DIR}/graphics.library.footprint.txt
