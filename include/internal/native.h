@@ -98,6 +98,14 @@ struct NativeGraphicsDisplay {
     ULONG stopped_signal;
     UBYTE* stack;
     struct NativeBitmapReply* replies;
+    // The field rows last scaled and transferred, to do so again only for the
+    // rows that change. Optional storage; it describes the display only while
+    // shown_valid is set, for the placement and border color beside it.
+    UBYTE* shown;
+    ULONG shown_size;
+    BOOL shown_valid;
+    struct GraphicsFramebufferScaleArea shown_area;
+    ULONG shown_background;
 };
 
 // Open during serialized library initialization. Close from a different task,

@@ -82,6 +82,9 @@ static BOOL presentBlank(struct NativeGraphicsDisplay* native, ULONG color)
         return TRUE;
     }
 
+    // Another owner may have used the display since the last picture.
+    native->shown_valid = FALSE;
+
     if (!pcFillGraphicsFramebuffer(&native->output, color) || !pcPresentGraphicsFramebuffer(&native->output)) {
         return FALSE;
     }
@@ -100,6 +103,8 @@ static void releaseDisplay(struct NativeGraphicsDisplay* native, struct GfxBase*
 
     pcReleaseViewDisplay(native->display, graphics);
     native->display = NULL;
+    // The rows on the display stay what they are: a new display with the same
+    // placement is compared with them, and only its different rows are sent.
 }
 
 static BOOL displayCrop(struct Rectangle* crop, struct MonitorSpec* monitor, struct GfxBase* graphics)
@@ -699,6 +704,82 @@ static void completeBitmapReplies(struct NativeGraphicsDisplay* native,
     }
 }
 
+typedef ULONG NativeWord __attribute__((may_alias));
+
+static BOOL sameWords(const UBYTE* first, const UBYTE* second, ULONG bytes)
+{
+    const NativeWord* left = (const NativeWord*)first;
+    const NativeWord* right = (const NativeWord*)second;
+
+    for (ULONG count = bytes >> 2; count; --count) {
+        if (*left++ != *right++) {
+            return FALSE;
+        }
+    }
+
+    for (ULONG x = bytes & ~3UL; x < bytes; ++x) {
+        if (first[x] != second[x]) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+static void copyWords(UBYTE* target, const UBYTE* source, ULONG bytes)
+{
+    NativeWord* output = (NativeWord*)target;
+    const NativeWord* input = (const NativeWord*)source;
+
+    for (ULONG count = bytes >> 2; count; --count) {
+        *output++ = *input++;
+    }
+
+    for (ULONG x = bytes & ~3UL; x < bytes; ++x) {
+        target[x] = source[x];
+    }
+}
+
+// Scale and transfer the field rows that differ from the ones shown. The
+// caller checked that whole rows of the field map to whole rows of the output.
+static BOOL presentChangedRows(struct NativeGraphicsDisplay* native, const struct GraphicsFramebuffer* field,
+    const struct GraphicsFramebufferScaleArea* area)
+{
+    ULONG stride = field->stride;
+    ULONG y = 0;
+
+    while (y < area->height) {
+        const UBYTE* row = field->pixels + (area->source_y + y) * stride;
+        UBYTE* shown = native->shown + y * stride;
+
+        if (sameWords(row, shown, stride)) {
+            ++y;
+            continue;
+        }
+
+        ULONG first = y;
+
+        do {
+            copyWords(shown, row, stride);
+            ++y;
+            row += stride;
+            shown += stride;
+        } while (y < area->height && !sameWords(row, shown, stride));
+
+        struct GraphicsFramebufferScaleArea band = *area;
+        band.source_y = area->source_y + first;
+        band.height = y - first;
+        band.dest_y = area->dest_y + (LONG)(first << area->y_shift);
+
+        if (!pcScaleFramebufferArea(&native->output, field, &band) ||
+            !pcPresentGraphicsFramebufferRows(&native->output, band.dest_y, band.height << area->y_shift)) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
 BOOL pcRefreshNativeDisplay(struct GfxBase* graphics)
 {
     struct NativeGraphicsDisplay* native = ((struct GraphicsLibrary*)graphics)->native;
@@ -713,7 +794,9 @@ BOOL pcRefreshNativeDisplay(struct GfxBase* graphics)
     BOOL success = FALSE;
 
     if (!active->owned) {
+        // Another owner may draw on the display from now on.
         releaseDisplay(native, graphics);
+        native->shown_valid = FALSE;
         goto done;
     }
 
@@ -775,8 +858,21 @@ BOOL pcRefreshNativeDisplay(struct GfxBase* graphics)
     struct NativeSpriteSources sprites;
     struct NativeSpriteField field;
 
-    if (!pcReadNativeSpriteSources(&sprites, graphics) ||
-        !pcInitNativeSpriteField(&field, &sprites, &native->sprite_rows, 0, monitor->total_rows)) {
+    if (!pcReadNativeSpriteSources(&sprites, graphics)) {
+        goto done;
+    }
+
+    UWORD horizontal = monitor->total_colorclocks - 2;
+
+    if (horizontal > 254) {
+        horizontal = 254;
+    }
+
+    horizontal &= ~1;
+
+    // An interlaced display alternates two fields: its rows are not compared.
+    BOOL lace = (graphics->Modes & LACE) != 0;
+    if (!pcInitNativeSpriteField(&field, &sprites, &native->sprite_rows, 0, monitor->total_rows)) {
         goto done;
     }
 
@@ -800,14 +896,6 @@ BOOL pcRefreshNativeDisplay(struct GfxBase* graphics)
     struct ViewFieldControls controls = native->controls;
     unsigned next;
     struct ViewDisplaySnapshot* next_display;
-    UWORD horizontal = monitor->total_colorclocks - 2;
-
-    if (horizontal > 254) {
-        horizontal = 254;
-    }
-
-    horizontal &= ~1;
-
     controls.field_link = native->display->timing[source].identity;
     composition.controls = pcApplyNativeViewFieldControls;
     composition.context = &controls;
@@ -819,32 +907,66 @@ BOOL pcRefreshNativeDisplay(struct GfxBase* graphics)
     }
 
     struct GraphicsFramebufferScaleArea area;
-    BOOL lace = (graphics->Modes & LACE) != 0;
     displayPlacement(&area, native, lace);
     ULONG background = composition.working.sprites.border_blank ? 0 : colors.colors[0];
     native->blank = FALSE;
 
-    if (native->clear_output || !lace) {
-        if (!pcFillGraphicsFramebuffer(&native->output, background)) {
-            goto done;
+    const struct GraphicsFramebuffer* composed = &buffers->field;
+    ULONG shown_size = composed->stride * area.height;
+
+    if (!lace && native->shown_size != shown_size) {
+        if (native->shown) {
+            FreeMem(native->shown, native->shown_size);
         }
+
+        native->shown = shown_size ? AllocMem(shown_size, MEMF_PUBLIC) : NULL;
+        native->shown_size = native->shown ? shown_size : 0;
+        native->shown_valid = FALSE;
+    }
+
+    // Whole field rows on whole output rows, none of them clipped.
+    BOOL rows = !lace && native->shown && area.y_shift >= 0 && area.dest_y >= 0 &&
+        area.source_y + area.height <= composed->mode.height &&
+        (ULONG)area.dest_y + (area.height << area.y_shift) <= native->output.mode.height;
+
+    if (rows && native->shown_valid && background == native->shown_background &&
+        area.source_x == native->shown_area.source_x && area.source_y == native->shown_area.source_y &&
+        area.width == native->shown_area.width && area.height == native->shown_area.height &&
+        area.dest_x == native->shown_area.dest_x && area.dest_y == native->shown_area.dest_y &&
+        area.x_shift == native->shown_area.x_shift && area.y_shift == native->shown_area.y_shift) {
+        success = presentChangedRows(native, composed, &area);
+        native->shown_valid = success;
     } else {
-        for (ULONG row = native->short_field; row < native->output.mode.height; row += 2) {
-            if (!pcFillGraphicsFramebufferArea(&native->output, background,
-                0, row, native->output.mode.width, 1)) {
+        native->shown_valid = FALSE;
+
+        if (native->clear_output || !lace) {
+            if (!pcFillGraphicsFramebuffer(&native->output, background)) {
                 goto done;
             }
+        } else {
+            for (ULONG row = native->short_field; row < native->output.mode.height; row += 2) {
+                if (!pcFillGraphicsFramebufferArea(&native->output, background, 0, row, native->output.mode.width, 1)) {
+                    goto done;
+                }
+            }
         }
-    }
 
-    if (lace) {
-        success = pcScaleFramebufferField(&native->output, &buffers->field, &area, native->short_field);
-    } else {
-        success = pcScaleFramebufferArea(&native->output, &buffers->field, &area);
-    }
+        if (lace) {
+            success = pcScaleFramebufferField(&native->output, composed, &area, native->short_field);
+        } else {
+            success = pcScaleFramebufferArea(&native->output, composed, &area);
+        }
 
-    if (success) {
-        success = pcPresentGraphicsFramebuffer(&native->output);
+        if (success) {
+            success = pcPresentGraphicsFramebuffer(&native->output);
+        }
+
+        if (success && rows) {
+            copyWords(native->shown, composed->pixels + area.source_y * composed->stride, shown_size);
+            native->shown_area = area;
+            native->shown_background = background;
+            native->shown_valid = TRUE;
+        }
     }
 
     if (success) {
@@ -1207,6 +1329,11 @@ BOOL pcCloseNativeDisplay(struct GfxBase* graphics)
     ReleaseSemaphore(graphics->ActiViewCprSemaphore);
     CloseDevice(&native->timer.tr_node);
     FreeMem(native->stack, DISPLAY_STACK_SIZE);
+
+    if (native->shown) {
+        FreeMem(native->shown, native->shown_size);
+    }
+
     FreeMem(native, sizeof(*native));
     FreeSignal(signal);
     Permit();
