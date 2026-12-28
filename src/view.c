@@ -1290,6 +1290,8 @@ static BOOL readViewPortFieldPlacement(const struct GraphicsFramebuffer* framebu
     return TRUE;
 }
 
+typedef ULONG ViewMaskWord __attribute__((may_alias));
+
 BOOL pcProjectViewPortSpan(struct GraphicsFramebuffer* framebuffer, const struct GraphicsFramebuffer* scratch,
     const struct ViewPortDisplaySnapshot* display, LONG origin_x, LONG origin_y,
     ULONG row, ULONG first, ULONG end, const struct ViewFieldOcclusion* occlusion)
@@ -2023,10 +2025,21 @@ static BOOL composeViewFieldBackground(struct GraphicsFramebuffer* framebuffer,
             }
         }
 
-        UBYTE* mask = occlusion->pixels + (ULONG)y * occlusion->stride;
+        UBYTE* mask = occlusion->pixels + (ULONG)y * occlusion->stride + first;
+        WORD count = end - first;
 
-        for (WORD x = first; x < end; ++x) {
-            mask[x] = 0;
+        // Whole longwords once the address allows it: this row is cleared for every picture.
+        for (; count > 0 && ((uintptr_t)mask & 3); --count) {
+            *mask++ = 0;
+        }
+
+        for (; count >= 4; count -= 4) {
+            *(ViewMaskWord*)mask = 0;
+            mask += 4;
+        }
+
+        for (; count > 0; --count) {
+            *mask++ = 0;
         }
     }
 
