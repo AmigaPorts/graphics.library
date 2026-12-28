@@ -72,25 +72,56 @@ BOOL pcCloseGraphicsFramebuffer(struct GraphicsFramebuffer* framebuffer, struct 
     return TRUE;
 }
 
-BOOL pcPresentGraphicsFramebuffer(struct GraphicsFramebuffer* framebuffer)
+typedef ULONG FramebufferWord __attribute__((may_alias));
+
+static void transferRow(volatile UBYTE* destination, const UBYTE* source, ULONG bytes)
+{
+    ULONG x = 0;
+
+    // The display is device memory: whole longwords only when both rows are
+    // aligned, which 16- and 32-bit formats always are.
+    if (!(((ULONG)destination | (ULONG)source) & 3)) {
+        volatile FramebufferWord* output = (volatile FramebufferWord*)destination;
+        const FramebufferWord* input = (const FramebufferWord*)source;
+
+        for (ULONG count = bytes >> 2; count; --count) {
+            *output++ = *input++;
+        }
+
+        x = bytes & ~3UL;
+    }
+
+    for (; x < bytes; ++x) {
+        destination[x] = source[x];
+    }
+}
+
+BOOL pcPresentGraphicsFramebufferRows(struct GraphicsFramebuffer* framebuffer, ULONG first, ULONG count)
 {
     if (!framebuffer || !framebuffer->pixels) {
         return FALSE;
     }
 
-    const UBYTE* source = framebuffer->pixels;
-    volatile UBYTE* destination = (APTR)framebuffer->mode.address;
+    ULONG height = framebuffer->mode.height;
 
-    for (ULONG y = 0; y < framebuffer->mode.height; ++y) {
-        for (ULONG x = 0; x < framebuffer->stride; ++x) {
-            destination[x] = source[x];
-        }
+    if (first >= height) {
+        return TRUE;
+    }
 
-        if (y + 1 < framebuffer->mode.height) {
-            source += framebuffer->stride;
-            destination += framebuffer->mode.stride;
-        }
+    if (count > height - first) {
+        count = height - first;
+    }
+
+    // Offsets instead of advancing pointers: nothing points past the display.
+    for (ULONG y = first; y < first + count; ++y) {
+        transferRow((volatile UBYTE*)framebuffer->mode.address + y * framebuffer->mode.stride,
+            framebuffer->pixels + y * framebuffer->stride, framebuffer->stride);
     }
 
     return TRUE;
+}
+
+BOOL pcPresentGraphicsFramebuffer(struct GraphicsFramebuffer* framebuffer)
+{
+    return framebuffer && pcPresentGraphicsFramebufferRows(framebuffer, 0, framebuffer->mode.height);
 }

@@ -40,6 +40,11 @@ BOOL pcCloseGraphicsFramebuffer(struct GraphicsFramebuffer* framebuffer, struct 
 // claims PCI devices nor changes hardware modes or installs a refresh task.
 BOOL pcPresentGraphicsFramebuffer(struct GraphicsFramebuffer* framebuffer);
 
+// Transfer only the given staging rows; the others keep what the display
+// shows. The caller knows which rows changed since its last transfer. Rows
+// beyond the mode are ignored.
+BOOL pcPresentGraphicsFramebufferRows(struct GraphicsFramebuffer* framebuffer, ULONG first, ULONG count);
+
 // Fill staging pixels from a 0x00RRGGBB color, retaining row padding. Validate
 // format and storage before writes. This neither presents nor chooses the
 // native display's background/border policy.
