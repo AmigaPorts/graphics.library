@@ -5,6 +5,28 @@
 #include <stdint.h>
 
 typedef ULONG FramebufferWord __attribute__((may_alias));
+typedef UWORD FramebufferPixel16 __attribute__((may_alias));
+
+// Clear bytes of ordinary RAM, by longwords once the address allows it.
+static void clearBytes(UBYTE* target, ULONG size)
+{
+    while (size && ((uintptr_t)target & 3)) {
+        *target++ = 0;
+        --size;
+    }
+
+    FramebufferWord* words = (FramebufferWord*)target;
+
+    for (ULONG count = size >> 2; count; --count) {
+        *words++ = 0;
+    }
+
+    target = (UBYTE*)words;
+
+    for (size &= 3; size; --size) {
+        *target++ = 0;
+    }
+}
 
 static unsigned pixelBytes(enum FramebufferFormat format)
 {
@@ -100,6 +122,7 @@ static void fillFramebuffer(struct GraphicsFramebuffer* framebuffer, ULONG rgb,
     ULONG value = pixelValue(framebuffer->mode.format, rgb);
     union {
         ULONG value;
+        UWORD halves[2];
         UBYTE bytes[4];
     } pixel;
 
@@ -117,18 +140,25 @@ static void fillFramebuffer(struct GraphicsFramebuffer* framebuffer, ULONG rgb,
         UBYTE* target = framebuffer->pixels + (top + y) * framebuffer->stride + left * bytes;
         ULONG remaining = width;
 
+        // A 16-bit row may start on a word between two longwords.
+        if (bytes == 2 && remaining && ((uintptr_t)target & 3) == 2) {
+            *(FramebufferPixel16*)target = pixel.halves[0];
+            target += 2;
+            --remaining;
+        }
+
         // Staging storage is ordinary RAM. Pack complete pixels into aligned
         // longwords; retain byte stores for RGB888 and unaligned rows.
         if (bytes != 3 && !((uintptr_t)target & 3)) {
             FramebufferWord* words = (FramebufferWord*)target;
-            ULONG count = (width * bytes) >> 2;
+            ULONG count = (remaining * bytes) >> 2;
 
             while (count--) {
                 *words++ = pixel.value;
             }
 
             target = (UBYTE*)words;
-            remaining = bytes == 2 ? width & 1 : 0;
+            remaining = bytes == 2 ? remaining & 1 : 0;
         }
 
         for (ULONG x = 0; x < remaining; ++x) {
@@ -232,6 +262,21 @@ BOOL pcFillGraphicsFramebufferArea(struct GraphicsFramebuffer* framebuffer, ULON
     return TRUE;
 }
 
+// Copy longword-aligned pixels of ordinary RAM.
+static void copyPixels(UBYTE* target, const UBYTE* source, ULONG size)
+{
+    FramebufferWord* output = (FramebufferWord*)target;
+    const FramebufferWord* input = (const FramebufferWord*)source;
+
+    for (ULONG count = size >> 2; count; --count) {
+        *output++ = *input++;
+    }
+
+    for (ULONG x = size & ~3UL; x < size; ++x) {
+        target[x] = source[x];
+    }
+}
+
 static BOOL scaleFramebuffer(struct GraphicsFramebuffer* destination,
     const struct GraphicsFramebuffer* source, const struct GraphicsFramebufferScaleArea* area,
     BOOL field_rows, BOOL short_field)
@@ -279,11 +324,92 @@ static BOOL scaleFramebuffer(struct GraphicsFramebuffer* destination,
     unsigned x_sample = area->x_shift < 0 ? -area->x_shift : 0;
     unsigned y_sample = area->y_shift < 0 ? -area->y_shift : 0;
 
+    ULONG row_step = field_rows ? 2 * destination->stride : destination->stride;
+    ULONG previous_y = 0;
+
     for (ULONG y = 0; y < height; ++y) {
         ULONG source_y = area->source_y + (((skip_y + y) >> y_repeat) << y_sample);
         const UBYTE* row = source->pixels + source_y * source->stride;
         ULONG output_y = field_rows ? (dest_y + y) * 2 + parity : dest_y + y;
         UBYTE* target = destination->pixels + output_y * destination->stride + dest_x * bytes;
+
+        // An enlarged source row repeats the row just written.
+        if (y && source_y == previous_y && !(((uintptr_t)target | row_step) & 3)) {
+            copyPixels(target, target - row_step, width * bytes);
+            continue;
+        }
+
+        previous_y = source_y;
+
+        if (bytes == 2 && !(((uintptr_t)row | (uintptr_t)target) & 1)) {
+            const FramebufferPixel16* pixels = (const FramebufferPixel16*)row;
+            FramebufferPixel16* output_pixels = (FramebufferPixel16*)target;
+
+            if (!x_repeat) {
+                ULONG source_x = area->source_x + (skip_x << x_sample);
+
+                if (!x_sample && !(((uintptr_t)(pixels + source_x) | (uintptr_t)target) & 3)) {
+                    copyPixels(target, (const UBYTE*)(pixels + source_x), width * 2);
+                    continue;
+                }
+
+                for (ULONG x = 0; x < width; ++x) {
+                    *output_pixels++ = pixels[source_x];
+                    source_x += 1UL << x_sample;
+                }
+            } else {
+                ULONG repeat = 1UL << x_repeat;
+                ULONG phase = skip_x & (repeat - 1);
+                ULONG remaining = width;
+                pixels += area->source_x + (skip_x >> x_repeat);
+
+                // Left clipping can start partway through a repeated pixel.
+                if (phase) {
+                    ULONG count = repeat - phase;
+                    UWORD pixel = *pixels++;
+
+                    if (count > remaining) {
+                        count = remaining;
+                    }
+
+                    remaining -= count;
+
+                    while (count--) {
+                        *output_pixels++ = pixel;
+                    }
+                }
+
+                if (x_repeat == 1) {
+                    while (remaining >= 2) {
+                        UWORD pixel = *pixels++;
+                        output_pixels[0] = pixel;
+                        output_pixels[1] = pixel;
+                        output_pixels += 2;
+                        remaining -= 2;
+                    }
+                } else {
+                    while (remaining >= repeat) {
+                        UWORD pixel = *pixels++;
+
+                        for (ULONG count = repeat; count; --count) {
+                            *output_pixels++ = pixel;
+                        }
+
+                        remaining -= repeat;
+                    }
+                }
+
+                if (remaining) {
+                    UWORD pixel = *pixels;
+
+                    do {
+                        *output_pixels++ = pixel;
+                    } while (--remaining);
+                }
+            }
+
+            continue;
+        }
 
         // Both staging buffers use the same format and byte order. Copy an
         // aligned 32-bit pixel intact, including its unused channel bits.
@@ -449,6 +575,26 @@ BOOL pcScaleSpriteOcclusion(const struct GraphicsFramebuffer* destination,
         ULONG phase = skip_x & (repeat - 1);
         ULONG remaining = width;
         row += area->source_x + (skip_x >> x_repeat);
+
+        // No sprite priority anywhere in the row is the usual case: four
+        // source bytes at a time say so, and the target is cleared by longwords.
+        if (!phase && !((uintptr_t)row & 3)) {
+            const FramebufferWord* words = (const FramebufferWord*)row;
+            ULONG count = (remaining >> x_repeat) >> 2;
+            ULONG any = 0;
+
+            for (ULONG index = 0; index < count; ++index) {
+                any |= words[index];
+            }
+
+            if (!any) {
+                ULONG size = (count << 2) << x_repeat;
+                clearBytes(target, size);
+                target += size;
+                row += count << 2;
+                remaining -= size;
+            }
+        }
 
         // Keep mask sampling in phase with the color scaler when clipping
         // starts or ends inside a repeated source pixel.
@@ -861,17 +1007,45 @@ static void readRasterRow(struct FramebufferRow* row, const struct GraphicsFrame
     }
 }
 
+// Each nibble expands into four byte-sized indices.
+static const ULONG spread[16] = {0x00000000, 0x00000001, 0x00000100, 0x00000101, 0x00010000, 0x00010001, 0x00010100,
+    0x00010101, 0x01000000, 0x01000001, 0x01000100, 0x01000101, 0x01010000, 0x01010001, 0x01010100, 0x01010101};
+
+struct FramebufferByteRow {
+    const UBYTE* planes[8];
+    UBYTE bits[8];
+    unsigned count;
+};
+
+// The usual row starts on a byte of every plane it has. Collect those planes
+// so that whole bytes are read without shifts; absent planes add nothing.
+static BOOL readByteRow(struct FramebufferByteRow* bytes, const struct FramebufferRow* row, ULONG x)
+{
+    bytes->count = 0;
+
+    for (unsigned plane = 0; plane < row->depth; ++plane) {
+        const UBYTE* data = row->planes[plane];
+        ULONG position = row->source_x[plane] + x;
+
+        if (!data) {
+            continue;
+        }
+
+        if ((uintptr_t)data == UINT32_MAX || (position & 7)) {
+            return FALSE;
+        }
+
+        bytes->planes[bytes->count] = data + (position >> 3);
+        bytes->bits[bytes->count++] = plane;
+    }
+
+    return TRUE;
+}
+
 static void planarIndices(const struct FramebufferRow* row, ULONG x, unsigned count, ULONG indices[2])
 {
-    // Each nibble expands into four byte-sized indices. Accumulate one plane
-    // at a time without a conditional branch for every individual source bit.
-    static const ULONG spread[16] = {
-        0x00000000, 0x00000001, 0x00000100, 0x00000101,
-        0x00010000, 0x00010001, 0x00010100, 0x00010101,
-        0x01000000, 0x01000001, 0x01000100, 0x01000101,
-        0x01010000, 0x01010001, 0x01010100, 0x01010101
-    };
-
+    // Accumulate one plane at a time without a conditional branch for every
+    // individual source bit.
     indices[0] = indices[1] = 0;
 
     for (unsigned plane = 0; plane < row->depth; ++plane) {
@@ -933,11 +1107,7 @@ BOOL pcWriteSpriteOcclusion(UBYTE* output, ULONG stride, ULONG size,
         // The normal default places all sprites in front. Clear the target
         // mask without fetching bitplanes whose contents cannot change it.
         for (ULONG y = 0; y < first_area->height; ++y) {
-            UBYTE* dest = output + (first_area->dest_y + y) * stride + first_area->dest_x;
-
-            for (ULONG x = 0; x < first_area->width; ++x) {
-                dest[x] = 0;
-            }
+            clearBytes(output + (first_area->dest_y + y) * stride + first_area->dest_x, first_area->width);
         }
 
         return TRUE;
@@ -994,6 +1164,7 @@ BOOL pcRenderIndexedRaster(struct GraphicsFramebuffer* framebuffer, const struct
     // The output byte order is the firmware format, independent of the 68k CPU.
     union {
         UBYTE bytes[256][4];
+        UWORD halves[256][2];
         ULONG words[256];
     } colors;
     unsigned entries = 1U << raster->depth;
@@ -1034,6 +1205,81 @@ BOOL pcRenderIndexedRaster(struct GraphicsFramebuffer* framebuffer, const struct
                 x += 8;
                 remaining -= 8;
             }
+        }
+
+        // The same for 16-bit staging RAM: one store for each pixel.
+        if (bytes == 2 && !((uintptr_t)dest & 1)) {
+            FramebufferPixel16* pixels = (FramebufferPixel16*)dest;
+
+            struct FramebufferByteRow byte_row;
+
+            if (remaining >= 8 && readByteRow(&byte_row, &source_row, x)) {
+                ULONG groups = remaining >> 3;
+                x += groups << 3;
+                remaining &= 7;
+
+                if (byte_row.count == 2) {
+                    // Four colours: the boot menu and the Shell.
+                    const UBYTE* first = byte_row.planes[0];
+                    const UBYTE* second = byte_row.planes[1];
+                    unsigned first_bit = byte_row.bits[0];
+                    unsigned second_bit = byte_row.bits[1];
+
+                    for (; groups; --groups) {
+                        UBYTE a = *first++;
+                        UBYTE b = *second++;
+                        ULONG packed = (spread[a >> 4] << first_bit) | (spread[b >> 4] << second_bit);
+                        pixels[0] = colors.halves[packed >> 24][0];
+                        pixels[1] = colors.halves[(packed >> 16) & 255][0];
+                        pixels[2] = colors.halves[(packed >> 8) & 255][0];
+                        pixels[3] = colors.halves[packed & 255][0];
+                        packed = (spread[a & 15] << first_bit) | (spread[b & 15] << second_bit);
+                        pixels[4] = colors.halves[packed >> 24][0];
+                        pixels[5] = colors.halves[(packed >> 16) & 255][0];
+                        pixels[6] = colors.halves[(packed >> 8) & 255][0];
+                        pixels[7] = colors.halves[packed & 255][0];
+                        pixels += 8;
+                    }
+                } else {
+                    for (; groups; --groups) {
+                        ULONG high = 0, low = 0;
+
+                        for (unsigned plane = 0; plane < byte_row.count; ++plane) {
+                            UBYTE bits = *byte_row.planes[plane]++;
+                            high |= spread[bits >> 4] << byte_row.bits[plane];
+                            low |= spread[bits & 15] << byte_row.bits[plane];
+                        }
+
+                        pixels[0] = colors.halves[high >> 24][0];
+                        pixels[1] = colors.halves[(high >> 16) & 255][0];
+                        pixels[2] = colors.halves[(high >> 8) & 255][0];
+                        pixels[3] = colors.halves[high & 255][0];
+                        pixels[4] = colors.halves[low >> 24][0];
+                        pixels[5] = colors.halves[(low >> 16) & 255][0];
+                        pixels[6] = colors.halves[(low >> 8) & 255][0];
+                        pixels[7] = colors.halves[low & 255][0];
+                        pixels += 8;
+                    }
+                }
+            }
+
+            while (remaining >= 8) {
+                ULONG indices[2];
+                planarIndices(&source_row, x, 8, indices);
+
+                for (unsigned group = 0; group < 2; ++group) {
+                    ULONG packed = indices[group];
+                    *pixels++ = colors.halves[packed >> 24][0];
+                    *pixels++ = colors.halves[(packed >> 16) & 255][0];
+                    *pixels++ = colors.halves[(packed >> 8) & 255][0];
+                    *pixels++ = colors.halves[packed & 255][0];
+                }
+
+                x += 8;
+                remaining -= 8;
+            }
+
+            dest = (UBYTE*)pixels;
         }
 
         while (remaining) {
